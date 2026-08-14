@@ -454,8 +454,12 @@ static HRESULT vkd3d_memory_transfer_queue_flush_locked(struct vkd3d_memory_tran
     submit_info.pCommandBufferInfos = &cmd_buffer_info;
     submit_info.signalSemaphoreInfoCount = ARRAY_SIZE(signal_semaphore_infos);
     submit_info.pSignalSemaphoreInfos = signal_semaphore_infos;
+    submit_info.waitSemaphoreInfoCount = queue->vkd3d_queue->wait_count;
+    submit_info.pWaitSemaphoreInfos = queue->vkd3d_queue->wait_semaphores;
 
     vr = VK_CALL(vkQueueSubmit2(vk_queue, 1, &submit_info, VK_NULL_HANDLE));
+    if (vr == VK_SUCCESS)
+        queue->vkd3d_queue->wait_count = 0u;
     vkd3d_queue_release(queue->vkd3d_queue);
 
     VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(queue->device, vr == VK_ERROR_DEVICE_LOST);
@@ -762,7 +766,175 @@ static HRESULT vkd3d_select_memory_flags(struct d3d12_device *device, const D3D1
     return S_OK;
 }
 
-static HRESULT vkd3d_create_global_buffer(struct d3d12_device *device, VkDeviceSize size, const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags, VkBuffer *vk_buffer)
+static pthread_mutex_t vkd3d_wici_buffer_budget_lock =
+        PTHREAD_MUTEX_INITIALIZER;
+static uint64_t vkd3d_wici_buffer_vram_reserved;
+static uint64_t vkd3d_wici_texture_vram_reserved;
+static uint64_t vkd3d_wici_mixed_vram_reserved;
+
+static bool vkd3d_wici_runtime_pageable_buffer_enabled(
+        const struct d3d12_device *device,
+        const struct vkd3d_allocate_memory_info *info)
+{
+    const char *enable = getenv("WICI_RESIDENCY_RUNTIME_SWAP_BUFFERS");
+    const char *minimum_text;
+    uint64_t minimum;
+
+    if (!enable || !strcmp(enable, "0"))
+        return false;
+    if (!device->wici_residency.enabled ||
+            !device->device_info.features2.features.sparseBinding)
+        return false;
+    if (info->heap_properties.Type != D3D12_HEAP_TYPE_DEFAULT ||
+            !(info->flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER) ||
+            (info->heap_flags & D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS) !=
+                    D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS ||
+            (info->flags & (VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH |
+                    VKD3D_ALLOCATION_FLAG_WICI_PINNED_RTAS)) ||
+            info->explicit_global_buffer_usage || info->host_ptr || info->pNext)
+        return false;
+    if (!strcmp(enable, "chunks") &&
+            !(info->flags & VKD3D_ALLOCATION_FLAG_WICI_ALLOCATOR_CHUNK))
+        return false;
+    minimum_text = getenv("WICI_RESIDENCY_RUNTIME_SWAP_BUFFER_MIN_MIB");
+    minimum = minimum_text && *minimum_text
+            ? strtoull(minimum_text, NULL, 10) * 1024ull * 1024ull
+            : 1024ull * 1024ull;
+    return info->memory_requirements.size >= minimum;
+}
+
+static bool vkd3d_wici_use_system_memory(
+        const D3D12_HEAP_PROPERTIES *heap_properties,
+        D3D12_HEAP_FLAGS heap_flags, VkDeviceSize allocation_size)
+{
+    const char *enable;
+
+    if (heap_properties->Type != D3D12_HEAP_TYPE_DEFAULT)
+        return false;
+
+    if ((heap_flags & D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS) ==
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)
+    {
+        enable = getenv("WICI_RESIDENCY_PIN_NOT_ZEROED_BUFFERS");
+        if (enable && strcmp(enable, "0") &&
+                (heap_flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED))
+            return false;
+        enable = getenv("WICI_RESIDENCY_SYSTEM_MEMORY_BUFFERS");
+        if (enable && strcmp(enable, "0"))
+        {
+            const char *budget_text =
+                    getenv("WICI_RESIDENCY_BUFFER_VRAM_MIB");
+            const char *minimum_text =
+                    getenv("WICI_RESIDENCY_BUFFER_VRAM_MIN_ALLOC_MIB");
+            const uint64_t budget = budget_text && *budget_text
+                    ? strtoull(budget_text, NULL, 10) * 1024ull * 1024ull
+                    : 0;
+            const uint64_t minimum = minimum_text && *minimum_text
+                    ? strtoull(minimum_text, NULL, 10) *
+                            1024ull * 1024ull
+                    : 0;
+            bool spill = true;
+
+            if (budget && allocation_size >= minimum)
+            {
+                pthread_mutex_lock(&vkd3d_wici_buffer_budget_lock);
+                if (allocation_size <=
+                        budget - min(budget,
+                                vkd3d_wici_buffer_vram_reserved))
+                {
+                    vkd3d_wici_buffer_vram_reserved += allocation_size;
+                    spill = false;
+                }
+                pthread_mutex_unlock(&vkd3d_wici_buffer_budget_lock);
+            }
+            return spill;
+        }
+        return false;
+    }
+
+    if ((heap_flags & D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES) ==
+            D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES)
+    {
+        enable = getenv("WICI_RESIDENCY_SYSTEM_MEMORY_STATIC_TEXTURES");
+        if (enable && strcmp(enable, "0"))
+        {
+            const char *budget_text =
+                    getenv("WICI_RESIDENCY_TEXTURE_VRAM_MIB");
+            const char *minimum_text =
+                    getenv("WICI_RESIDENCY_TEXTURE_VRAM_MIN_ALLOC_MIB");
+            const uint64_t budget = budget_text && *budget_text
+                    ? strtoull(budget_text, NULL, 10) * 1024ull * 1024ull
+                    : 0;
+            const uint64_t minimum = minimum_text && *minimum_text
+                    ? strtoull(minimum_text, NULL, 10) *
+                            1024ull * 1024ull
+                    : 0;
+            bool spill = true;
+
+            if (budget && allocation_size >= minimum)
+            {
+                pthread_mutex_lock(&vkd3d_wici_buffer_budget_lock);
+                if (allocation_size <=
+                        budget - min(budget,
+                                vkd3d_wici_texture_vram_reserved))
+                {
+                    vkd3d_wici_texture_vram_reserved += allocation_size;
+                    spill = false;
+                }
+                pthread_mutex_unlock(&vkd3d_wici_buffer_budget_lock);
+            }
+            return spill;
+        }
+        return false;
+    }
+
+    enable = getenv("WICI_RESIDENCY_SYSTEM_MEMORY_MIXED_HEAPS");
+    if (enable && strcmp(enable, "0"))
+    {
+        const char *budget_text =
+                getenv("WICI_RESIDENCY_MIXED_VRAM_MIB");
+        const char *minimum_text =
+                getenv("WICI_RESIDENCY_MIXED_VRAM_MIN_ALLOC_MIB");
+        const uint64_t budget = budget_text && *budget_text
+                ? strtoull(budget_text, NULL, 10) * 1024ull * 1024ull
+                : 0;
+        const uint64_t minimum = minimum_text && *minimum_text
+                ? strtoull(minimum_text, NULL, 10) *
+                        1024ull * 1024ull
+                : 0;
+        bool spill = false;
+
+        /*
+         * Unrestricted DEFAULT heaps can alias buffers and images. Keep small
+         * heaps device-local and only spill large heaps after a dedicated
+         * mixed-heap VRAM budget has been consumed. This mode is opt-in since
+         * some drivers do not expose a host memory type compatible with every
+         * image that an unrestricted heap may contain.
+         */
+        if (allocation_size >= minimum)
+        {
+            pthread_mutex_lock(&vkd3d_wici_buffer_budget_lock);
+            if (!budget || allocation_size >
+                    budget - min(budget,
+                            vkd3d_wici_mixed_vram_reserved))
+            {
+                spill = true;
+            }
+            else
+            {
+                vkd3d_wici_mixed_vram_reserved += allocation_size;
+            }
+            pthread_mutex_unlock(&vkd3d_wici_buffer_budget_lock);
+        }
+        return spill;
+    }
+
+    return false;
+}
+
+static HRESULT vkd3d_create_global_buffer(struct d3d12_device *device,
+        VkDeviceSize size, const D3D12_HEAP_PROPERTIES *heap_properties,
+        D3D12_HEAP_FLAGS heap_flags, bool sparse, VkBuffer *vk_buffer)
 {
     D3D12_RESOURCE_DESC1 resource_desc;
 
@@ -782,7 +954,10 @@ static HRESULT vkd3d_create_global_buffer(struct d3d12_device *device, VkDeviceS
             heap_properties->Type != D3D12_HEAP_TYPE_READBACK)
         resource_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-    return vkd3d_create_buffer(device, heap_properties, heap_flags, &resource_desc, "global-buffer", vk_buffer);
+    return vkd3d_create_buffer_with_sparse_flags(device,
+            sparse ? NULL : heap_properties, heap_flags, &resource_desc,
+            "global-buffer", sparse ? VK_BUFFER_CREATE_SPARSE_BINDING_BIT : 0,
+            vk_buffer);
 }
 
 static void vkd3d_report_memory_budget(struct d3d12_device *device)
@@ -1229,12 +1404,40 @@ static void vkd3d_free_write_watch_pointer(void *pointer)
 #endif
 }
 
+static void vkd3d_memory_allocation_wait_for_wici_sparse_init(
+        const struct vkd3d_memory_allocation *allocation,
+        struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkSemaphoreWaitInfo semaphore_wait;
+    VkResult vr;
+
+    if (!allocation->wici_init_timeline_value)
+        return;
+
+    memset(&semaphore_wait, 0, sizeof(semaphore_wait));
+    semaphore_wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    semaphore_wait.semaphoreCount = 1;
+    semaphore_wait.pSemaphores = &device->sparse_init_timeline;
+    semaphore_wait.pValues = &allocation->wici_init_timeline_value;
+
+    if ((vr = VK_CALL(vkWaitSemaphores(device->vk_device,
+            &semaphore_wait, UINT64_MAX))))
+        ERR("Failed to wait for WiCi sparse buffer initialization, vr %d.\n", vr);
+}
+
 static void vkd3d_memory_allocation_free(const struct vkd3d_memory_allocation *allocation, struct d3d12_device *device, struct vkd3d_memory_allocator *allocator)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
 
     TRACE("allocation %p, device %p, allocator %p.\n", allocation, device, allocator);
 
+    if (allocation->flags & VKD3D_ALLOCATION_FLAG_WICI_PAGEABLE_BUFFER)
+    {
+        vkd3d_memory_allocation_wait_for_wici_sparse_init(allocation, device);
+        vkd3d_wici_untrack_buffer_allocation(device,
+                (struct vkd3d_memory_allocation *)allocation);
+    }
     vkd3d_descriptor_debug_unregister_cookie(device->descriptor_qa_global_info, allocation->resource.cookie);
 
     if (allocation->flags & VKD3D_ALLOCATION_FLAG_ALLOW_WRITE_WATCH)
@@ -1255,7 +1458,12 @@ static void vkd3d_memory_allocation_free(const struct vkd3d_memory_allocation *a
     if (allocation->flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER)
         VK_CALL(vkDestroyBuffer(device->vk_device, allocation->resource.vk_buffer, NULL));
 
-    vkd3d_free_device_memory(device, &allocation->device_allocation);
+    if (!(allocation->flags & VKD3D_ALLOCATION_FLAG_WICI_PAGEABLE_BUFFER) ||
+            !allocation->wici_backing_pooled)
+        vkd3d_free_device_memory(device, &allocation->device_allocation);
+    if (allocation->flags & VKD3D_ALLOCATION_FLAG_WICI_PAGEABLE_BUFFER)
+        vkd3d_wici_cleanup_buffer_allocation(device,
+                (struct vkd3d_memory_allocation *)allocation);
 }
 
 static bool vkd3d_is_imported_allocation(const struct vkd3d_allocate_memory_info *info)
@@ -1288,6 +1496,7 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
     void *host_ptr = info->host_ptr;
     void *dummy_mapping;
     uint32_t type_mask;
+    bool wici_pageable_buffer;
     bool request_bda;
     VkResult vr;
     HRESULT hr;
@@ -1295,14 +1504,25 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
     TRACE("allocation %p, device %p, allocator %p, info %p.\n", allocation, device, allocator, info);
 
     memset(allocation, 0, sizeof(*allocation));
+    wici_pageable_buffer = vkd3d_wici_runtime_pageable_buffer_enabled(device, info);
     allocation->heap_type = vkd3d_normalize_heap_type(&info->heap_properties);
     allocation->flags = info->flags;
+    if (wici_pageable_buffer)
+        allocation->flags |= VKD3D_ALLOCATION_FLAG_WICI_PAGEABLE_BUFFER;
     allocation->explicit_global_buffer_usage = info->explicit_global_buffer_usage;
 
     /* This also sort of validates the heap description,
      * so we want to do this before creating any objects */
     if (FAILED(hr = vkd3d_select_memory_flags(device, &info->heap_properties, &type_flags)))
         return hr;
+
+    if (vkd3d_wici_use_system_memory(&info->heap_properties,
+            info->heap_flags, info->memory_requirements.size))
+    {
+        type_flags = 0;
+        INFO("WiCi residency: selecting non-device-local backing for %"PRIu64" KiB, heap flags %#x.\n",
+                info->memory_requirements.size / 1024, info->heap_flags);
+    }
 
     /* Mask out optional memory properties as needed.
      * This is relevant for chunk allocator fallbacks
@@ -1333,7 +1553,8 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
              * and derive the exact memory requirements from that. Any buffer
              * resources are just going to use this buffer with an offset. */
             if (FAILED(hr = vkd3d_create_global_buffer(device, info->memory_requirements.size,
-                    &info->heap_properties, info->heap_flags, &allocation->resource.vk_buffer)))
+                    &info->heap_properties, info->heap_flags,
+                    wici_pageable_buffer, &allocation->resource.vk_buffer)))
                 return hr;
         }
 
@@ -1341,6 +1562,14 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
                 allocation->resource.vk_buffer, &memory_requirements));
 
         memory_requirements.memoryTypeBits &= info->memory_requirements.memoryTypeBits;
+
+        if (wici_pageable_buffer)
+        {
+            allocation->wici_bind_size = memory_requirements.size;
+            allocation->wici_memory_type_bits =
+                    memory_requirements.memoryTypeBits;
+            allocation->wici_restore_priority = info->vk_memory_priority;
+        }
 
         if (vkd3d_address_binding_tracker_active(&device->address_binding_tracker))
         {
@@ -1494,11 +1723,22 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
         bind_info.memory = allocation->device_allocation.vk_memory;
         bind_info.memoryOffset = 0;
 
-        if ((vr = VK_CALL(vkBindBufferMemory2(device->vk_device, 1, &bind_info))) < 0)
+        if (wici_pageable_buffer)
         {
-            ERR("Failed to bind buffer memory, vr %d.\n", vr);
+            hr = vkd3d_wici_bind_sparse_buffer_memory(device,
+                    allocation->resource.vk_buffer,
+                    allocation->device_allocation.vk_memory,
+                    allocation->wici_bind_size,
+                    &allocation->wici_init_timeline_value);
+        }
+        else if ((vr = VK_CALL(vkBindBufferMemory2(
+                device->vk_device, 1, &bind_info))) < 0)
+            hr = hresult_from_vk_result(vr);
+        if (FAILED(hr))
+        {
+            ERR("Failed to bind buffer memory, hr %#x.\n", (int)hr);
             vkd3d_memory_allocation_free(allocation, device, allocator);
-            return hresult_from_vk_result(vr);
+            return hr;
         }
 
         /* Assign GPU address as necessary. */
@@ -1510,7 +1750,7 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
             if (FAILED(hr = vkd3d_allocation_assign_gpu_address(allocation, device, allocator)))
             {
                 vkd3d_memory_allocation_free(allocation, device, allocator);
-                return hresult_from_vk_result(vr);
+                return hr;
             }
         }
     }
@@ -1528,6 +1768,14 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
 
     vkd3d_descriptor_debug_register_allocation_cookie(device->descriptor_qa_global_info,
             allocation->resource.cookie, info);
+
+    if (wici_pageable_buffer &&
+            FAILED(hr = vkd3d_wici_track_buffer_allocation(device, allocation)))
+    {
+        ERR("Failed to register WiCi pageable buffer allocation, hr %#x.\n", hr);
+        vkd3d_memory_allocation_free(allocation, device, allocator);
+        return hr;
+    }
 
     if (VKD3D_CONFIG_FLAG_IS_SET(DAMAGE_NOT_ZEROED_ALLOCATIONS) &&
             (allocation->flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER) &&
@@ -1824,7 +2072,8 @@ static HRESULT vkd3d_memory_allocator_try_add_chunk(struct vkd3d_memory_allocato
     alloc_info.heap_properties = *heap_properties;
     /* sub-allocations are always explicitly cleared if needed on the outside. */
     alloc_info.heap_flags = heap_flags | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
-    alloc_info.flags = VKD3D_ALLOCATION_FLAG_NO_FALLBACK;
+    alloc_info.flags = VKD3D_ALLOCATION_FLAG_NO_FALLBACK |
+            VKD3D_ALLOCATION_FLAG_WICI_ALLOCATOR_CHUNK;
     alloc_info.optional_memory_properties = optional_properties;
     alloc_info.vk_memory_priority = vkd3d_convert_to_vk_prio(D3D12_RESIDENCY_PRIORITY_NORMAL);
     alloc_info.explicit_global_buffer_usage = 0;
@@ -1942,9 +2191,22 @@ static HRESULT vkd3d_suballocate_memory(struct d3d12_device *device, struct vkd3
     if (FAILED(hr = vkd3d_select_memory_flags(device, &info->heap_properties, &type_flags)))
         return hr;
 
-    /* Prefer device-local memory if allowed for this allocation */
-    required_mask = vkd3d_find_memory_types_with_flags(device, type_flags & ~optional_flags);
-    optional_mask = vkd3d_find_memory_types_with_flags(device, type_flags);
+    if (vkd3d_wici_use_system_memory(&info->heap_properties,
+            info->heap_flags, info->memory_requirements.size))
+    {
+        /* A zero property mask alone would still let the chunk allocator reuse a
+         * device-local chunk. Explicitly exclude those chunks for the spill path. */
+        type_flags = 0;
+        required_mask = (uint32_t)((1ull << device->memory_properties.memoryTypeCount) - 1ull) &
+                ~vkd3d_find_memory_types_with_flags(device, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        optional_mask = required_mask;
+    }
+    else
+    {
+        /* Prefer device-local memory if allowed for this allocation */
+        required_mask = vkd3d_find_memory_types_with_flags(device, type_flags & ~optional_flags);
+        optional_mask = vkd3d_find_memory_types_with_flags(device, type_flags);
+    }
 
     pthread_mutex_lock(&allocator->mutex);
 
@@ -2020,12 +2282,18 @@ bool vkd3d_allocate_image_memory_prefers_dedicated(struct d3d12_device *device,
 static bool vkd3d_memory_info_allow_suballocate(struct d3d12_device *device,
         const struct vkd3d_allocate_memory_info *info)
 {
+    /* Keep the normal vkd3d small-buffer chunking policy. The chunk allocation
+     * itself goes through vkd3d_memory_allocation_init(), where the WiCi test
+     * turns its single global VkBuffer into a sparse object. This preserves the
+     * VA and paging coverage while avoiding thousands of tiny sparse buffers. */
     /* pNext implies dedicated allocation or similar. Host pointer implies external memory import. */
     if (info->pNext || info->host_ptr)
         return false;
 
     /* We must never suballocate these. */
-    if ((info->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH) || (info->heap_flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH))
+    if ((info->flags & (VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH |
+            VKD3D_ALLOCATION_FLAG_WICI_PINNED_RTAS)) ||
+            (info->heap_flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH))
         return false;
 
     /* All suballocated buffers must have a GLOBAL buffer that can be used to clear memory. */

@@ -26,6 +26,9 @@
 #include "vkd3d_d3dkmt.h"
 #include "vkd3d_rw_spinlock.h"
 #include "vkd3d_descriptor_debug.h"
+#include "rvk_desc_ir.h"
+#include "rvk_frame_ir.h"
+#include "rvk_frame_profile.h"
 #include "hashmap.h"
 
 #define VKD3D_NULL_SRV_FORMAT DXGI_FORMAT_R8G8B8A8_UNORM
@@ -166,13 +169,14 @@ static inline VkDeviceSize adjust_sparse_buffer_size(VkDeviceSize size)
     return size;
 }
 
-HRESULT vkd3d_create_buffer(struct d3d12_device *device,
+HRESULT vkd3d_create_buffer_with_sparse_flags(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
-        const D3D12_RESOURCE_DESC1 *desc, const char *tag, VkBuffer *vk_buffer)
+        const D3D12_RESOURCE_DESC1 *desc, const char *tag,
+        VkBufferCreateFlags sparse_flags, VkBuffer *vk_buffer)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     VkExternalMemoryBufferCreateInfo external_info;
-    const bool sparse_resource = !heap_properties;
+    const bool sparse_resource = sparse_flags != 0;
     VkBufferCreateInfo buffer_info;
     D3D12_HEAP_TYPE heap_type;
     VkResult vr;
@@ -196,9 +200,7 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
 
     if (sparse_resource)
     {
-        buffer_info.flags |= VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
-                VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
-                VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+        buffer_info.flags |= sparse_flags;
         buffer_info.size = adjust_sparse_buffer_size(buffer_info.size);
     }
 
@@ -289,6 +291,19 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
     }
 
     return hresult_from_vk_result(vr);
+}
+
+HRESULT vkd3d_create_buffer(struct d3d12_device *device,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        const D3D12_RESOURCE_DESC1 *desc, const char *tag, VkBuffer *vk_buffer)
+{
+    const VkBufferCreateFlags sparse_flags = heap_properties ? 0 :
+            VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+            VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+            VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+
+    return vkd3d_create_buffer_with_sparse_flags(device, heap_properties,
+            heap_flags, desc, tag, sparse_flags, vk_buffer);
 }
 
 static unsigned int max_miplevel_count(const D3D12_RESOURCE_DESC1 *desc)
@@ -714,7 +729,8 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
     VkImageFormatListCreateInfo *format_list = &create_info->format_list;
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     VkImageCreateInfo *image_info = &create_info->image_info;
-    const bool sparse_resource = !heap_properties;
+    const bool sparse_resource = !heap_properties ||
+            (resource && (resource->flags & VKD3D_RESOURCE_WICI_SPARSE_IMAGE));
     const struct vkd3d_format *format;
     bool disable_compression;
     bool use_concurrent;
@@ -852,7 +868,8 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
             && desc->SampleDesc.Count == 1)
         image_info->flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 
-    if (device->device_info.maintenance_11_features.maintenance11 && (
+    if (!sparse_resource &&
+            device->device_info.maintenance_11_features.maintenance11 && (
             desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
             desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D))
     {
@@ -908,6 +925,8 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
     image_info->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     if (resource && (resource->flags & VKD3D_RESOURCE_COMMITTED) &&
+            !(resource->flags & (VKD3D_RESOURCE_RESERVED |
+                    VKD3D_RESOURCE_WICI_SPARSE_IMAGE)) &&
             device->device_info.zero_initialize_device_memory_features.zeroInitializeDeviceMemory &&
             !(resource->heap_flags & (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_SHARED)))
     {
@@ -917,7 +936,8 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
 
     if (sparse_resource)
     {
-        if (desc->Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)
+        if (!(resource && (resource->flags & VKD3D_RESOURCE_WICI_SPARSE_IMAGE)) &&
+                desc->Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)
         {
             WARN("D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE must be used for reserved texture.\n");
             return E_INVALIDARG;
@@ -1940,7 +1960,8 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
 
         *total_tile_count = tile_count;
     }
-    else if (resource->flags & VKD3D_RESOURCE_RESERVED)
+    else if (resource->flags & (VKD3D_RESOURCE_RESERVED |
+            VKD3D_RESOURCE_WICI_SPARSE_IMAGE))
     {
         VK_CALL(vkGetImageSparseMemoryRequirements(device->vk_device,
                 resource->res.vk_image, &memory_requirement_count, NULL));
@@ -3097,6 +3118,13 @@ static HRESULT d3d12_resource_validate_usage(const D3D12_RESOURCE_DESC1 *desc,
     if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
             (total_flags & required_image_flags) != required_image_flags)
     {
+        WARN("Resource usage detail: dim %u fmt #%x vk_fmt #%x flags #%x "
+                "size %"PRIu64"x%u depth/array %u mips %u samples %u "
+                "required_vk_flags %#x total_vk_flags %#x cast_count %u.\n",
+                desc->Dimension, desc->Format, format ? format->vk_format : 0,
+                desc->Flags, desc->Width, desc->Height, desc->DepthOrArraySize,
+                desc->MipLevels, desc->SampleDesc.Count, required_image_flags,
+                total_flags, num_castable_formats);
         WARN("Requested resource flags #%x, but no format in cast list supports it.\n",
                 desc->Flags);
         return E_INVALIDARG;
@@ -3455,7 +3483,8 @@ static HRESULT d3d12_resource_init_page_table(struct d3d12_resource *resource,
     VkResult vr;
 
     /* If a fallback resource, ignore. */
-    if (!(resource->flags & VKD3D_RESOURCE_RESERVED))
+    if (!(resource->flags & (VKD3D_RESOURCE_RESERVED |
+            VKD3D_RESOURCE_WICI_SPARSE_IMAGE)))
         return S_OK;
 
     memset(&bind_info, 0, sizeof(bind_info));
@@ -3818,6 +3847,7 @@ static void d3d12_resource_wait_for_sparse_init(struct d3d12_resource *resource)
 
 void d3d12_resource_decref_retained(struct d3d12_resource *resource)
 {
+    vkd3d_wici_submission_end(resource);
     if (vkd3d_atomic_uint32_load_explicit(&resource->internal_refcount, vkd3d_memory_order_relaxed) == 1)
     {
         unsigned int data_size;
@@ -3878,7 +3908,10 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
 
-    if (resource->flags & VKD3D_RESOURCE_RESERVED)
+    vkd3d_wici_untrack_resource(resource);
+
+    if (resource->flags & (VKD3D_RESOURCE_RESERVED |
+            VKD3D_RESOURCE_WICI_SPARSE_IMAGE))
         d3d12_resource_wait_for_sparse_init(resource);
 
     d3d_destruction_notifier_free(&resource->destruction_notifier);
@@ -3890,7 +3923,10 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
     if (resource->flags & VKD3D_RESOURCE_EXTERNAL)
         return;
 
-    if (resource->flags & VKD3D_RESOURCE_RESERVED)
+    vkd3d_wici_resource_cleanup_backing(resource);
+
+    if (resource->flags & (VKD3D_RESOURCE_RESERVED |
+            VKD3D_RESOURCE_WICI_SPARSE_IMAGE))
     {
         vkd3d_free_device_memory(device, &resource->sparse.vk_metadata_memory);
         vkd3d_free(resource->sparse.tiles);
@@ -3985,6 +4021,212 @@ static HRESULT d3d12_resource_create_vk_resource(struct d3d12_resource *resource
     }
 
     return S_OK;
+}
+
+static HRESULT d3d12_resource_create(struct d3d12_device *device,
+        uint32_t flags, const D3D12_RESOURCE_DESC1 *desc,
+        const D3D12_HEAP_PROPERTIES *heap_properties,
+        D3D12_HEAP_FLAGS heap_flags, D3D12_RESOURCE_STATES initial_state,
+        const D3D12_CLEAR_VALUE *optimized_clear_value,
+        UINT num_castable_formats, const DXGI_FORMAT *castable_formats,
+        struct d3d12_resource **resource);
+
+static bool d3d12_resource_wici_sparse_texture_enabled(
+        struct d3d12_device *device, const D3D12_RESOURCE_DESC1 *desc,
+        const D3D12_HEAP_PROPERTIES *heap_properties,
+        D3D12_HEAP_FLAGS heap_flags, HANDLE shared_handle)
+{
+    const struct vkd3d_format *format;
+    const char *minimum_text;
+    const char *enable;
+    bool writable;
+    uint64_t minimum;
+
+    writable = desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    enable = getenv(writable
+            ? "WICI_RESIDENCY_SPARSE_WRITABLE_TEXTURES"
+            : "WICI_RESIDENCY_SPARSE_STATIC_TEXTURES");
+
+    if (!device->wici_residency.enabled || !enable || !strcmp(enable, "0") ||
+            !device->internal_sparse_queue ||
+            !heap_properties ||
+            heap_properties->Type != D3D12_HEAP_TYPE_DEFAULT ||
+            desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            desc->SampleDesc.Count != 1 || shared_handle ||
+            (heap_flags & (D3D12_HEAP_FLAG_SHARED |
+                    D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)))
+        return false;
+
+    minimum_text = getenv("WICI_RESIDENCY_SPARSE_MIN_BYTES");
+    minimum = minimum_text && *minimum_text
+            ? strtoull(minimum_text, NULL, 10) : VKD3D_TILE_SIZE;
+    if (desc->Width * (uint64_t)max(desc->Height, 1u) * 4ull < minimum)
+        return false;
+
+    format = vkd3d_get_format(device, desc->Format, false);
+    return format && vkd3d_popcount(format->vk_aspect_mask) == 1 &&
+            (format->supported_sparse_sample_counts & desc->SampleDesc.Count);
+}
+
+static HRESULT d3d12_resource_wici_register_sparse_texture(
+        struct d3d12_resource *resource)
+{
+    struct d3d12_device *device = resource->device;
+    WiciResidencyPagingEvent event;
+    WiciResidencyResourceInfo info;
+    bool writable;
+    VkResult vr;
+
+    writable = resource->desc.Flags &
+            (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+
+    memset(&info, 0, sizeof(info));
+    info.struct_size = sizeof(info);
+    info.abi_version = WICI_RESIDENCY_ABI_VERSION;
+    info.resource_id = (uint64_t)resource->res.cookie.index + 1ull;
+    info.logical_size = resource->wici_backing_size;
+    info.kind = WICI_RESIDENCY_RESOURCE_IMAGE;
+    info.eviction_class = writable
+            ? WICI_RESIDENCY_EVICTION_DYNAMIC_DIRTY
+            : WICI_RESIDENCY_EVICTION_STATIC_CLEAN;
+    info.flags = WICI_RESIDENCY_RESOURCE_SPARSE;
+    if (writable)
+        info.flags |= WICI_RESIDENCY_RESOURCE_HOST_MIGRATABLE;
+    else
+        info.flags |= WICI_RESIDENCY_RESOURCE_NONRESIDENT_READ_SAFE;
+    info.array_layers = resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+            ? 1u : resource->desc.DepthOrArraySize;
+    info.image = resource->res.vk_image;
+    info.format = resource->format->vk_format;
+    info.extent.width = resource->desc.Width;
+    info.extent.height = resource->desc.Height;
+    info.extent.depth = resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+            ? resource->desc.DepthOrArraySize : 1u;
+    info.mip_levels = resource->desc.MipLevels;
+    info.image_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!(resource->desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+        info.image_usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        info.image_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        info.image_usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        info.image_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+
+    vr = device->wici_residency.register_resource(device->vk_device, &info);
+    if (vr != VK_SUCCESS)
+        return hresult_from_vk_result(vr);
+
+    resource->wici_resource_id = info.resource_id;
+    resource->wici_registered = true;
+    resource->wici_paging_state = 0;
+    vkd3d_wici_track_resource(resource);
+
+    memset(&event, 0, sizeof(event));
+    event.struct_size = sizeof(event);
+    event.abi_version = WICI_RESIDENCY_ABI_VERSION;
+    event.resource_id = resource->wici_resource_id;
+    event.bytes = resource->wici_backing_size;
+    event.sparse_bound_delta = (int64_t)resource->wici_backing_size;
+    event.operation = WICI_RESIDENCY_PAGE_IN;
+    device->wici_residency.record_paging_event(device->vk_device, &event);
+    return S_OK;
+}
+
+static HRESULT d3d12_resource_create_wici_sparse_committed(
+        struct d3d12_device *device, const D3D12_RESOURCE_DESC1 *desc,
+        const D3D12_HEAP_PROPERTIES *heap_properties,
+        D3D12_HEAP_FLAGS heap_flags, D3D12_RESOURCE_STATES initial_state,
+        const D3D12_CLEAR_VALUE *optimized_clear_value,
+        UINT num_castable_formats, const DXGI_FORMAT *castable_formats,
+        struct d3d12_resource **resource)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct d3d12_resource *object;
+    struct vkd3d_allocate_memory_info allocate_info;
+    VkMemoryRequirements requirements;
+    uint64_t backing_size;
+    HRESULT hr;
+
+    if (FAILED(hr = d3d12_resource_create(device,
+            VKD3D_RESOURCE_COMMITTED | VKD3D_RESOURCE_ALLOCATION |
+                    VKD3D_RESOURCE_WICI_SPARSE_IMAGE,
+            desc, heap_properties, heap_flags, initial_state,
+            optimized_clear_value, num_castable_formats, castable_formats,
+            &object)))
+        return hr;
+
+    object->flags |= VKD3D_RESOURCE_GENERAL_LAYOUT;
+    object->common_layout = VK_IMAGE_LAYOUT_GENERAL;
+
+    if (FAILED(hr = d3d12_resource_create_vk_resource(object,
+            num_castable_formats, castable_formats, device)) ||
+            FAILED(hr = d3d12_resource_init_sparse_info(
+            object, device, &object->sparse)))
+        goto fail;
+
+    VK_CALL(vkGetImageMemoryRequirements(device->vk_device,
+            object->res.vk_image, &requirements));
+    backing_size = max(requirements.size,
+            (VkDeviceSize)object->sparse.tile_count * VKD3D_TILE_SIZE);
+    backing_size = align(backing_size, (VkDeviceSize)VKD3D_TILE_SIZE);
+
+    memset(&allocate_info, 0, sizeof(allocate_info));
+    allocate_info.memory_requirements = requirements;
+    allocate_info.memory_requirements.size = backing_size;
+    allocate_info.memory_requirements.alignment = max(
+            allocate_info.memory_requirements.alignment,
+            (VkDeviceSize)VKD3D_TILE_SIZE);
+    allocate_info.memory_requirements.alignment = max(
+            allocate_info.memory_requirements.alignment,
+            device->device_info.properties2.properties.limits.
+                    bufferImageGranularity);
+    allocate_info.heap_properties = *heap_properties;
+    allocate_info.heap_flags = heap_flags;
+    if (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        allocate_info.heap_flags |= D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+    else
+        allocate_info.heap_flags |= D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+    allocate_info.flags = VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER |
+            VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION;
+    allocate_info.explicit_global_buffer_usage =
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    allocate_info.vk_memory_priority =
+            vkd3d_convert_to_vk_prio(D3D12_RESIDENCY_PRIORITY_NORMAL);
+    if (FAILED(hr = vkd3d_allocate_memory(device,
+            &device->memory_allocator, &allocate_info,
+            &object->private_mem)))
+        goto fail;
+
+    object->private_mem.heap_type = D3D12_HEAP_TYPE_DEFAULT;
+    object->private_mem.resource.size = backing_size;
+    object->flags |= VKD3D_RESOURCE_WICI_SPARSE_BACKING |
+            VKD3D_RESOURCE_RETAINED_GPU_REFERENCE;
+    object->wici_backing_size = backing_size;
+    object->wici_backing_offset = object->private_mem.offset;
+    object->wici_backing_allocator_owned = true;
+
+    if (FAILED(hr = vkd3d_wici_bind_sparse_resource(object,
+            object->private_mem.device_allocation.vk_memory)) ||
+            FAILED(hr = d3d12_resource_wici_register_sparse_texture(object)))
+        goto fail;
+
+    TRACE("WiCi residency: sparse runtime-swappable texture %u, "
+            "%"PRIu64" KiB, %u tiles.\n", object->res.cookie.index,
+            backing_size / 1024, object->sparse.tile_count);
+    *resource = object;
+    return S_OK;
+
+fail:
+    d3d12_resource_destroy_and_release_device(object, device);
+    return hr;
 }
 
 static size_t vkd3d_compute_resource_layouts_from_desc(struct d3d12_device *device,
@@ -4231,6 +4473,19 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
     struct d3d12_resource *object;
     HRESULT hr;
 
+    if (d3d12_resource_wici_sparse_texture_enabled(device, desc,
+            heap_properties, heap_flags, shared_handle))
+    {
+        hr = d3d12_resource_create_wici_sparse_committed(device, desc,
+                heap_properties, heap_flags, initial_state,
+                optimized_clear_value, num_castable_formats,
+                castable_formats, resource);
+        if (SUCCEEDED(hr))
+            return hr;
+        WARN("WiCi sparse texture creation failed, falling back to a normal committed texture, hr %#x.\n",
+                (int)hr);
+    }
+
     if (FAILED(hr = d3d12_resource_create(device, VKD3D_RESOURCE_COMMITTED | VKD3D_RESOURCE_ALLOCATION,
             desc, heap_properties, heap_flags, initial_state, optimized_clear_value,
             num_castable_formats, castable_formats,
@@ -4420,6 +4675,14 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
         allocate_info.heap_desc.SizeInBytes = align(desc->Width, allocate_info.heap_desc.Alignment);
         allocate_info.heap_desc.Flags = heap_flags | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
         allocate_info.vk_memory_priority = object->priority.residency_count ? vkd3d_convert_to_vk_prio(object->priority.d3d12priority) : 0.f;
+
+        if (object->flags & VKD3D_RESOURCE_ACCELERATION_STRUCTURE)
+        {
+            allocate_info.extra_allocation_flags |=
+                    VKD3D_ALLOCATION_FLAG_WICI_PINNED_RTAS;
+            INFO("WiCi residency: keeping declared RTAS storage normal, size %"PRIu64" bytes.\n",
+                    desc->Width);
+        }
 
         if (!VKD3D_CONFIG_FLAG_IS_SET(DAMAGE_NOT_ZEROED_ALLOCATIONS))
         {
@@ -4843,6 +5106,7 @@ static void vkd3d_view_destroy(struct vkd3d_view *view, struct d3d12_device *dev
             VK_CALL(vkDestroySampler(device->vk_device, view->vk_sampler, NULL));
             break;
         case VKD3D_VIEW_TYPE_ACCELERATION_STRUCTURE:
+            vkd3d_wici_forget_rtas(device, view->vk_acceleration_structure);
             VK_CALL(vkDestroyAccelerationStructureKHR(device->vk_device, view->vk_acceleration_structure, NULL));
             break;
         default:
@@ -4858,6 +5122,117 @@ void vkd3d_view_decref(struct vkd3d_view *view, struct d3d12_device *device)
         vkd3d_view_destroy(view, device);
 }
 
+static void d3d12_desc_copy_phase_end(uint32_t phase, uint64_t t0, uint64_t calls)
+{
+    uint64_t now;
+
+    if (!t0)
+        return;
+    now = vkd3d_get_current_time_ns();
+    vkd3d_rvk_d3d12_copy_phase_add(phase, now >= t0 ? now - t0 : 0, calls);
+}
+
+static bool d3d12_desc_copy_local_skip_enabled(void)
+{
+    static int enabled = -1;
+    char env[VKD3D_PATH_MAX];
+
+    if (enabled < 0)
+    {
+        enabled = vkd3d_get_env_var("VKD3D_RVK_DESC_IR_LOCAL_SKIP", env, sizeof(env)) &&
+                strcmp(env, "1") == 0;
+    }
+
+    return enabled && vkd3d_rvk_desc_ir_is_enabled();
+}
+
+static bool d3d12_desc_copy_local_skip_dst(const struct d3d12_desc_split *dst,
+        D3D12_DESCRIPTOR_HEAP_TYPE heap_type)
+{
+    if (!d3d12_desc_copy_local_skip_enabled())
+        return false;
+    if (!dst->heap || !(dst->heap->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+        return false;
+
+    return heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+            heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+}
+
+void d3d12_desc_copy_batch_init(struct d3d12_desc_copy_batch *batch)
+{
+    batch->vk_copies = batch->stack;
+    batch->vk_copy_count = 0;
+    batch->vk_copy_capacity = ARRAY_SIZE(batch->stack);
+}
+
+void d3d12_desc_copy_batch_flush(struct d3d12_desc_copy_batch *batch, struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    uint64_t rvk_phase_t0;
+
+    if (!batch->vk_copy_count)
+        return;
+
+    rvk_phase_t0 = vkd3d_rvk_d3d12_copy_phase_begin();
+    VK_CALL(vkUpdateDescriptorSets(device->vk_device, 0, NULL,
+            batch->vk_copy_count, batch->vk_copies));
+    d3d12_desc_copy_phase_end(VKD3D_RVK_D3D12_COPY_PHASE_VKUPDATE, rvk_phase_t0, 1);
+    batch->vk_copy_count = 0;
+}
+
+void d3d12_desc_copy_batch_cleanup(struct d3d12_desc_copy_batch *batch)
+{
+    if (batch->vk_copies != batch->stack)
+        vkd3d_free(batch->vk_copies);
+    batch->vk_copies = batch->stack;
+    batch->vk_copy_count = 0;
+    batch->vk_copy_capacity = ARRAY_SIZE(batch->stack);
+}
+
+static void d3d12_desc_copy_batch_append(struct d3d12_desc_copy_batch *batch,
+        struct d3d12_device *device, const VkCopyDescriptorSet *vk_copies, uint32_t copy_count)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    uint32_t required_capacity;
+    VkCopyDescriptorSet *new_copies;
+    uint64_t rvk_phase_t0;
+
+    if (!copy_count)
+        return;
+
+    required_capacity = batch->vk_copy_count + copy_count;
+    if (required_capacity > batch->vk_copy_capacity)
+    {
+        uint32_t new_capacity = max(required_capacity, batch->vk_copy_capacity * 2);
+        size_t new_size = sizeof(*new_copies) * new_capacity;
+
+        if (batch->vk_copies == batch->stack)
+        {
+            if ((new_copies = vkd3d_malloc(new_size)))
+                memcpy(new_copies, batch->stack, sizeof(*new_copies) * batch->vk_copy_count);
+        }
+        else
+        {
+            new_copies = vkd3d_realloc(batch->vk_copies, new_size);
+        }
+
+        if (!new_copies)
+        {
+            d3d12_desc_copy_batch_flush(batch, device);
+            rvk_phase_t0 = vkd3d_rvk_d3d12_copy_phase_begin();
+            VK_CALL(vkUpdateDescriptorSets(device->vk_device, 0, NULL, copy_count, vk_copies));
+            d3d12_desc_copy_phase_end(VKD3D_RVK_D3D12_COPY_PHASE_VKUPDATE, rvk_phase_t0, 1);
+            return;
+        }
+
+        batch->vk_copies = new_copies;
+        batch->vk_copy_capacity = new_capacity;
+    }
+
+    memcpy(batch->vk_copies + batch->vk_copy_count, vk_copies, sizeof(*vk_copies) * copy_count);
+    batch->vk_copy_count += copy_count;
+}
+
 void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
         struct d3d12_device *device)
 {
@@ -4870,14 +5245,24 @@ void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descript
     VkCopyDescriptorSet *vk_copy;
     uint32_t copy_count = 0;
     uint32_t flags;
+    uint64_t rvk_phase_t0;
+    bool local_skip;
 
+    rvk_phase_t0 = vkd3d_rvk_d3d12_copy_phase_begin();
     src = d3d12_desc_decode_va(src_va);
     dst = d3d12_desc_decode_va(dst_va);
+    VKD3D_RVK_DESC_DELTA_SHADOW_CALL(vkd3d_rvk_desc_delta_shadow_record_intent,
+            "simple", dst.heap->desc.Type, dst_va, src_va, 1, true);
 
     flags = src.view->info.flags;
     set_mask = src.types->set_info_mask;
+    local_skip = d3d12_desc_copy_local_skip_dst(&dst, dst.heap->desc.Type);
 
-    if (flags & VKD3D_DESCRIPTOR_FLAG_SINGLE_DESCRIPTOR)
+    if (local_skip)
+    {
+        copy_count = 0;
+    }
+    else if (flags & VKD3D_DESCRIPTOR_FLAG_SINGLE_DESCRIPTOR)
     {
         /* Faster path, there is no need to fetch set info deep into the guts of d3d12_device,
          * and also, we don't get a dependency chain on the CTZ loop -> index, which causes OoO bubbles
@@ -4937,30 +5322,42 @@ void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descript
             }
         }
     }
+    d3d12_desc_copy_phase_end(VKD3D_RVK_D3D12_COPY_PHASE_META, rvk_phase_t0, 1);
 
+    rvk_phase_t0 = vkd3d_rvk_d3d12_copy_phase_begin();
     if (flags & VKD3D_DESCRIPTOR_FLAG_RAW_VA_AUX_BUFFER)
     {
         const VkDeviceAddress *src_vas = src.heap->raw_va_aux_buffer.host_ptr;
         VkDeviceAddress *dst_vas = dst.heap->raw_va_aux_buffer.host_ptr;
         dst_vas[dst.offset] = src_vas[src.offset];
     }
+    d3d12_desc_copy_phase_end(VKD3D_RVK_D3D12_COPY_PHASE_AUX, rvk_phase_t0, 1);
 
-    if (copy_count)
+    if (!local_skip && copy_count)
+    {
+        rvk_phase_t0 = vkd3d_rvk_d3d12_copy_phase_begin();
         VK_CALL(vkUpdateDescriptorSets(device->vk_device, 0, NULL, copy_count, vk_copies));
+        d3d12_desc_copy_phase_end(VKD3D_RVK_D3D12_COPY_PHASE_VKUPDATE, rvk_phase_t0, 1);
+    }
 
+    rvk_phase_t0 = vkd3d_rvk_d3d12_copy_phase_begin();
     if (flags & VKD3D_DESCRIPTOR_FLAG_BUFFER_OFFSET)
     {
         const struct vkd3d_bound_buffer_range *src_buffer_ranges = src.heap->buffer_ranges.host_ptr;
         struct vkd3d_bound_buffer_range *dst_buffer_ranges = dst.heap->buffer_ranges.host_ptr;
         dst_buffer_ranges[dst.offset] = src_buffer_ranges[src.offset];
     }
+    d3d12_desc_copy_phase_end(VKD3D_RVK_D3D12_COPY_PHASE_AUX, rvk_phase_t0, 1);
 
+    rvk_phase_t0 = vkd3d_rvk_d3d12_copy_phase_begin();
     *dst.types = *src.types;
     *dst.view = *src.view;
+    d3d12_desc_copy_phase_end(VKD3D_RVK_D3D12_COPY_PHASE_META, rvk_phase_t0, 1);
 }
 
-void d3d12_desc_copy_range(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
-        unsigned int count, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, struct d3d12_device *device)
+static void d3d12_desc_copy_range_internal(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
+        unsigned int count, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, struct d3d12_device *device,
+        struct d3d12_desc_copy_batch *batch)
 {
     VkCopyDescriptorSet vk_copies[VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS];
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
@@ -4972,12 +5369,22 @@ void d3d12_desc_copy_range(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descripto
     uint32_t copy_count = 0;
     uint32_t set_info_index;
     unsigned int i;
+    uint64_t rvk_phase_t0;
+    bool local_skip;
 
+    rvk_phase_t0 = vkd3d_rvk_d3d12_copy_phase_begin();
     src = d3d12_desc_decode_va(src_va);
     dst = d3d12_desc_decode_va(dst_va);
+    VKD3D_RVK_DESC_DELTA_SHADOW_CALL(vkd3d_rvk_desc_delta_shadow_record_intent,
+            "range", heap_type, dst_va, src_va, count, true);
 
-    for (i = 0; i < count; i++)
-        set_info_mask |= src.types[i].set_info_mask;
+    local_skip = d3d12_desc_copy_local_skip_dst(&dst, heap_type);
+
+    if (!local_skip)
+    {
+        for (i = 0; i < count; i++)
+            set_info_mask |= src.types[i].set_info_mask;
+    }
 
     memcpy(dst.view, src.view, sizeof(*dst.view) * count);
     memcpy(dst.types, src.types, sizeof(*dst.types) * count);
@@ -5010,7 +5417,9 @@ void d3d12_desc_copy_range(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descripto
             vk_copy->descriptorCount = count;
         }
     }
+    d3d12_desc_copy_phase_end(VKD3D_RVK_D3D12_COPY_PHASE_META, rvk_phase_t0, 1);
 
+    rvk_phase_t0 = vkd3d_rvk_d3d12_copy_phase_begin();
     if (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
     {
         const VkDeviceAddress *src_vas = src.heap->raw_va_aux_buffer.host_ptr;
@@ -5024,13 +5433,32 @@ void d3d12_desc_copy_range(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descripto
             memcpy(dst_ranges + dst.offset, src_ranges + src.offset, sizeof(*dst_ranges) * count);
         }
     }
+    d3d12_desc_copy_phase_end(VKD3D_RVK_D3D12_COPY_PHASE_AUX, rvk_phase_t0, 1);
 
-    if (copy_count)
-        VK_CALL(vkUpdateDescriptorSets(device->vk_device, 0, NULL, copy_count, vk_copies));
+    if (!local_skip && copy_count)
+    {
+        if (batch)
+        {
+            d3d12_desc_copy_batch_append(batch, device, vk_copies, copy_count);
+        }
+        else
+        {
+            rvk_phase_t0 = vkd3d_rvk_d3d12_copy_phase_begin();
+            VK_CALL(vkUpdateDescriptorSets(device->vk_device, 0, NULL, copy_count, vk_copies));
+            d3d12_desc_copy_phase_end(VKD3D_RVK_D3D12_COPY_PHASE_VKUPDATE, rvk_phase_t0, 1);
+        }
+    }
 }
 
-void d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
+void d3d12_desc_copy_range(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
         unsigned int count, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, struct d3d12_device *device)
+{
+    d3d12_desc_copy_range_internal(dst_va, src_va, count, heap_type, device, NULL);
+}
+
+void d3d12_desc_copy_batched(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
+        unsigned int count, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, struct d3d12_device *device,
+        struct d3d12_desc_copy_batch *batch)
 {
 #ifdef VKD3D_ENABLE_DESCRIPTOR_QA
     if (!d3d12_device_use_embedded_mutable_descriptors(device))
@@ -5065,7 +5493,13 @@ void d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t
         }
     }
     else
-        d3d12_desc_copy_range(dst_va, src_va, count, heap_type, device);
+        d3d12_desc_copy_range_internal(dst_va, src_va, count, heap_type, device, batch);
+}
+
+void d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
+        unsigned int count, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, struct d3d12_device *device)
+{
+    d3d12_desc_copy_batched(dst_va, src_va, count, heap_type, device, NULL);
 }
 
 bool vkd3d_create_raw_r32ui_vk_buffer_view(struct d3d12_device *device,
@@ -5163,8 +5597,8 @@ bool vkd3d_create_acceleration_structure_view(struct d3d12_device *device, const
     buffer_address = vkd3d_get_buffer_device_address(device, desc->buffer) + desc->offset;
 
     /* RADV crashes on CopyRTAS if it comes from CreateRTAS2 because a VkBuffer is expected to be there. */
-    broken_rtas_dac = device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV &&
-        device->device_info.properties2.properties.driverVersion < VK_MAKE_VERSION(26, 2, 0);
+    broken_rtas_dac = (device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV &&
+        device->device_info.properties2.properties.driverVersion < VK_MAKE_VERSION(26, 2, 0));
 
     if (!broken_rtas_dac && device->device_info.device_address_commands_features.deviceAddressCommands)
     {
@@ -5788,7 +6222,10 @@ static void d3d12_descriptor_heap_write_null_descriptor_template(vkd3d_cpu_descr
         }
 
         if (num_writes)
+        {
+            VKD3D_RVK_DESC_IR_CALL(vkd3d_rvk_desc_ir_flush_pending, desc.heap->device);
             VK_CALL(vkUpdateDescriptorSets(desc.heap->device->vk_device, num_writes, writes, 0, NULL));
+        }
     }
 
     desc.view->info.flags = 0;
@@ -5831,6 +6268,7 @@ void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
     struct d3d12_desc_split_embedded d;
     VkDeviceAddressRangeEXT addr_range;
     VkHostAddressRangeEXT desc_range;
+    uint64_t phase_t0;
 
     if (!desc)
     {
@@ -5844,8 +6282,8 @@ void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
         return;
     }
 
+    phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
     d = d3d12_desc_decode_embedded_resource_va(desc_va);
-
     memset(&desc_info, 0, sizeof(desc_info));
     desc_info.sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
     desc_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -5856,13 +6294,26 @@ void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
         addr_range.address = desc->BufferLocation;
         addr_range.size = desc->SizeInBytes;
     }
+    vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_LOOKUP,
+            vkd3d_get_current_time_ns() - phase_t0, 1);
 
+    phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
     memset(stack_payload, 0, device->bindless_state.cbv_srv_uav_size);
 
     desc_range.address = stack_payload + device->bindless_state.packed_raw_buffer_offset;
     desc_range.size = device->bindless_state.heap.ubo_size;
+    vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_BUILD,
+            vkd3d_get_current_time_ns() - phase_t0, 1);
+
+    phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
     VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+    vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_ICD,
+            vkd3d_get_current_time_ns() - phase_t0, 1);
+
+    phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
     memcpy(d.payload, stack_payload, device->bindless_state.cbv_srv_uav_size);
+    vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_TAIL,
+            vkd3d_get_current_time_ns() - phase_t0, 1);
 }
 
 void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
@@ -5872,6 +6323,7 @@ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
     VkDescriptorAddressInfoEXT addr_info;
     struct d3d12_desc_split_embedded d;
     VkDescriptorGetInfoEXT get_info;
+    uint64_t phase_t0;
 
     if (!desc)
     {
@@ -5892,10 +6344,14 @@ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
         return;
     }
 
+    phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
     d = d3d12_desc_decode_embedded_resource_va(desc_va);
+    vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_LOOKUP,
+            vkd3d_get_current_time_ns() - phase_t0, 1);
 
     /* Metadata is irrelevant for CBV since we don't enable table hoisting. */
 
+    phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
     get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
     get_info.pNext = NULL;
     get_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -5914,10 +6370,15 @@ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
      * at the typed offset. */
     d3d12_descriptor_heap_write_null_descriptor_template_embedded_partial(device, desc_va,
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, device->bindless_state.packed_raw_buffer_offset);
+    vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_BUILD,
+            vkd3d_get_current_time_ns() - phase_t0, 1);
 
+    phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
     VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
             device->device_info.descriptor_buffer_properties.robustUniformBufferDescriptorSize,
             d.payload + device->bindless_state.packed_raw_buffer_offset));
+    vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_ICD,
+            vkd3d_get_current_time_ns() - phase_t0, 1);
 }
 
 void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
@@ -5935,6 +6396,7 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
     uint32_t vk_write_count = 0;
     struct d3d12_desc_split d;
     void *payload;
+    uint64_t phase_t0;
 
     uint32_t info_index;
 
@@ -5950,11 +6412,14 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
         return;
     }
 
+    phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
     vk_descriptor_type = vkd3d_bindless_state_get_cbv_descriptor_type(&device->bindless_state);
 
     if (!desc->BufferLocation)
     {
         d3d12_descriptor_heap_write_null_descriptor_template(desc_va, vk_descriptor_type);
+        vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_TAIL,
+                vkd3d_get_current_time_ns() - phase_t0, 1);
         return;
     }
 
@@ -5965,7 +6430,10 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
             VKD3D_BINDLESS_SET_CBV);
 
     binding = vkd3d_bindless_state_binding_from_info_index(&device->bindless_state, info_index);
+    vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_LOOKUP,
+            vkd3d_get_current_time_ns() - phase_t0, 1);
 
+    phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
     d.types->set_info_mask = 1u << info_index;
     d.types->single_binding = binding;
     d.view->info.buffer.va = desc->BufferLocation;
@@ -5993,11 +6461,18 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
         addr_info.address = desc->BufferLocation;
         addr_info.range = desc->SizeInBytes;
         payload = d3d12_descriptor_heap_get_mapped_payload(d.heap, binding.set, d.offset);
+        vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_BUILD,
+                vkd3d_get_current_time_ns() - phase_t0, 1);
+
+        phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
         VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
                 device->device_info.descriptor_buffer_properties.robustUniformBufferDescriptorSize,
                 payload));
+        vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_ICD,
+                vkd3d_get_current_time_ns() - phase_t0, 1);
 #ifdef VKD3D_ENABLE_DESCRIPTOR_QA
         /* Only used for descriptor QA in this path. */
+        phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
         resource = vkd3d_va_map_deref(&device->memory_allocator.va_map, desc->BufferLocation);
 #endif
     }
@@ -6009,12 +6484,15 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
         descriptor_info.buffer.range = min(desc->SizeInBytes, resource->size - descriptor_info.buffer.offset);
 
         vkd3d_init_write_descriptor_set(&vk_writes[vk_write_count++], &d, binding, vk_descriptor_type, &descriptor_info);
+        vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_BUILD,
+                vkd3d_get_current_time_ns() - phase_t0, 1);
     }
 
     /* Clear out sibling typed descriptor if appropriate.
      * Native drivers are robust against scenarios like these, and so we need to be too. */
     if (device->bindless_state.flags & VKD3D_BINDLESS_MUTABLE_TYPE_SPLIT_RAW_TYPED)
     {
+        phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
         /* The NULL descriptor template for non-embedded is too messy to invoke here. */
         info_index = VKD3D_BINDLESS_STATE_INFO_INDEX_MUTABLE_SPLIT_TYPED;
         binding = vkd3d_bindless_state_binding_from_info_index(&device->bindless_state, info_index);
@@ -6025,9 +6503,15 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
             get_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
             get_info.data.pUniformTexelBuffer = NULL;
             payload = d3d12_descriptor_heap_get_mapped_payload(d.heap, binding.set, d.offset);
+            vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_BUILD,
+                    vkd3d_get_current_time_ns() - phase_t0, 1);
+
+            phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
             VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
                     device->device_info.descriptor_buffer_properties.robustUniformTexelBufferDescriptorSize,
                     payload));
+            vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_ICD,
+                    vkd3d_get_current_time_ns() - phase_t0, 1);
         }
         else
         {
@@ -6036,10 +6520,17 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
             null_descriptor_info.buffer.range = VK_WHOLE_SIZE;
             vkd3d_init_write_descriptor_set(&vk_writes[vk_write_count++], &d, binding,
                     VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, &null_descriptor_info);
+            vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_BUILD,
+                    vkd3d_get_current_time_ns() - phase_t0, 1);
         }
     }
     else
+    {
+        phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
         d.view->info.buffer.flags |= VKD3D_DESCRIPTOR_FLAG_SINGLE_DESCRIPTOR;
+        vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_BUILD,
+                vkd3d_get_current_time_ns() - phase_t0, 1);
+    }
 
 #ifdef VKD3D_ENABLE_DESCRIPTOR_QA
     if (VKD3D_CONFIG_FLAG_IS_SET(INSTRUCTION_QA_CHECKS))
@@ -6053,8 +6544,15 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
 #endif
 
     if (vk_write_count)
+    {
+        phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
+        VKD3D_RVK_DESC_IR_CALL(vkd3d_rvk_desc_ir_flush_pending, device);
         VK_CALL(vkUpdateDescriptorSets(device->vk_device, vk_write_count, vk_writes, 0, NULL));
+        vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_ICD,
+                vkd3d_get_current_time_ns() - phase_t0, 1);
+    }
 
+    phase_t0 = vkd3d_rvk_d3d12_cbv_phase_begin();
     vkd3d_descriptor_metadata_view_set_qa_cookie(d.view, resource ? resource->cookie : vkd3d_null_cookie());
     vkd3d_descriptor_debug_write_descriptor(d.heap->descriptor_heap_info.host_ptr,
             d.heap->cookie,
@@ -6063,6 +6561,8 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
                     VKD3D_DESCRIPTOR_QA_TYPE_UNIFORM_BUFFER_BIT :
                     VKD3D_DESCRIPTOR_QA_TYPE_STORAGE_BUFFER_BIT,
             d.view->qa_cookie);
+    vkd3d_rvk_d3d12_cbv_phase_add(VKD3D_RVK_D3D12_CBV_PHASE_TAIL,
+            vkd3d_get_current_time_ns() - phase_t0, 1);
 }
 
 static unsigned int vkd3d_view_flags_from_d3d12_buffer_srv_flags(D3D12_BUFFER_SRV_FLAGS flags)
@@ -6681,7 +7181,10 @@ static void vkd3d_create_buffer_srv(vkd3d_cpu_descriptor_va_t desc_va,
             d.heap->cookie, d.offset, descriptor_qa_flags, d.view->qa_cookie);
 
     if (vk_write_count)
+    {
+        VKD3D_RVK_DESC_IR_CALL(vkd3d_rvk_desc_ir_flush_pending, device);
         VK_CALL(vkUpdateDescriptorSets(device->vk_device, vk_write_count, vk_write, 0, NULL));
+    }
 }
 
 static void vkd3d_texture_view_desc_fixup(struct d3d12_device *device, struct vkd3d_texture_view_desc *desc)
@@ -7097,7 +7600,10 @@ static void vkd3d_create_texture_srv(vkd3d_cpu_descriptor_va_t desc_va,
         d.view->info.image.flags |= VKD3D_DESCRIPTOR_FLAG_SINGLE_DESCRIPTOR;
 
     if (vk_write_count)
+    {
+        VKD3D_RVK_DESC_IR_CALL(vkd3d_rvk_desc_ir_flush_pending, device);
         VK_CALL(vkUpdateDescriptorSets(device->vk_device, vk_write_count, vk_writes, 0, NULL));
+    }
 
     vkd3d_descriptor_metadata_view_set_qa_cookie(d.view, view ? view->cookie : vkd3d_null_cookie());
     vkd3d_descriptor_debug_write_descriptor(d.heap->descriptor_heap_info.host_ptr,
@@ -7718,6 +8224,7 @@ static void vkd3d_create_buffer_uav(vkd3d_cpu_descriptor_va_t desc_va, struct d3
             d.heap->cookie, d.offset,
             descriptor_qa_flags, d.view->qa_cookie);
 
+    VKD3D_RVK_DESC_IR_CALL(vkd3d_rvk_desc_ir_flush_pending, device);
     VK_CALL(vkUpdateDescriptorSets(device->vk_device, vk_write_count, vk_write, 0, NULL));
 }
 
@@ -7964,7 +8471,10 @@ static void vkd3d_create_texture_uav(vkd3d_cpu_descriptor_va_t desc_va,
         d.view->info.image.flags |= VKD3D_DESCRIPTOR_FLAG_SINGLE_DESCRIPTOR;
 
     if (vk_write_count)
+    {
+        VKD3D_RVK_DESC_IR_CALL(vkd3d_rvk_desc_ir_flush_pending, device);
         VK_CALL(vkUpdateDescriptorSets(device->vk_device, vk_write_count, vk_writes, 0, NULL));
+    }
 
     vkd3d_descriptor_metadata_view_set_qa_cookie(d.view, view ? view->cookie : vkd3d_null_cookie());
     vkd3d_descriptor_debug_write_descriptor(d.heap->descriptor_heap_info.host_ptr,
@@ -8520,6 +9030,7 @@ void d3d12_desc_create_sampler(vkd3d_cpu_descriptor_va_t desc_va,
         descriptor_info.image.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
         vkd3d_init_write_descriptor_set(&vk_write, &d, binding, VK_DESCRIPTOR_TYPE_SAMPLER, &descriptor_info);
+        VKD3D_RVK_DESC_IR_CALL(vkd3d_rvk_desc_ir_flush_pending, device);
         VK_CALL(vkUpdateDescriptorSets(device->vk_device, 1, &vk_write, 0, NULL));
     }
 
@@ -9407,6 +9918,7 @@ static void d3d12_descriptor_heap_zero_initialize(struct d3d12_descriptor_heap *
         break;
     }
 
+    VKD3D_RVK_DESC_IR_CALL(vkd3d_rvk_desc_ir_flush_pending, device);
     VK_CALL(vkUpdateDescriptorSets(device->vk_device, 1, &write, 0, NULL));
     vkd3d_free(image_infos);
     vkd3d_free(buffer_view_infos);
@@ -9723,7 +10235,10 @@ static void d3d12_descriptor_heap_update_extra_bindings(struct d3d12_descriptor_
     }
 
     if (write_count)
+    {
+        VKD3D_RVK_DESC_IR_CALL(vkd3d_rvk_desc_ir_flush_pending, device);
         VK_CALL(vkUpdateDescriptorSets(device->vk_device, write_count, vk_writes, 0, NULL));
+    }
 }
 
 static void d3d12_descriptor_heap_add_null_descriptor_template_buffers(
@@ -10172,6 +10687,7 @@ HRESULT d3d12_descriptor_heap_create(struct d3d12_device *device,
     }
 
     d3d12_descriptor_heap_init_descriptors(object);
+    vkd3d_rvk_desc_ir_heap_created(object);
 
     TRACE("Created descriptor heap %p.\n", object);
 

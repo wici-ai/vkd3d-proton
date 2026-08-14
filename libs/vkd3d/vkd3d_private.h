@@ -44,6 +44,7 @@
 #include "vkd3d_native_sync_handle.h"
 #include "config_flags.h"
 #include "copy_utils.h"
+#include "wici_residency_abi.h"
 #include <assert.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -137,6 +138,7 @@ struct vkd3d_vulkan_info
     bool KHR_fragment_shader_barycentric;
     bool KHR_external_memory_win32;
     bool KHR_external_semaphore_win32;
+    bool KHR_external_memory_fd;
     bool KHR_present_wait2;
     bool KHR_present_id2;
     bool KHR_present_wait;
@@ -773,6 +775,12 @@ enum vkd3d_allocation_flag
      * and we do not consume space in the VA map. */
     VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH  = (1u << 6),
     VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION  = (1u << 7),
+    VKD3D_ALLOCATION_FLAG_WICI_PAGEABLE_BUFFER = (1u << 8),
+    VKD3D_ALLOCATION_FLAG_WICI_ALLOCATOR_CHUNK = (1u << 9),
+    /* NVIDIA currently times out when an acceleration structure is built in
+     * sparse buffer storage. Keep explicitly declared RTAS storage out of the
+     * sparse allocator while allowing ordinary buffers to remain pageable. */
+    VKD3D_ALLOCATION_FLAG_WICI_PINNED_RTAS = (1u << 10),
 };
 
 #define VKD3D_MEMORY_CHUNK_SIZE (VKD3D_VA_BLOCK_SIZE * 8)
@@ -860,6 +868,30 @@ struct vkd3d_memory_allocation
     uint64_t clear_semaphore_value;
 
     struct vkd3d_memory_chunk *chunk;
+
+    /* WiCi runtime sparse paging. Only non-suballocated DEFAULT global
+     * allocations opt in. The VkBuffer and BDA remain stable while backing
+     * migrates between device-local memory and a host-visible shadow. */
+    struct vkd3d_memory_allocation *wici_next;
+    LONG wici_inflight_count;
+    uint64_t wici_resource_id;
+    unsigned int wici_paging_state;
+    uint64_t wici_init_timeline_value;
+    VkDeviceSize wici_bind_size;
+    VkDeviceSize wici_backing_offset;
+    uint32_t wici_memory_type_bits;
+    float wici_restore_priority;
+    VkBuffer wici_shadow_buffer;
+    struct vkd3d_device_memory_allocation wici_shadow_memory;
+    VkDeviceSize wici_shadow_offset;
+    void *wici_shadow_data;
+    VkDeviceSize wici_rtas_serialized_size;
+    bool wici_shadow_accounted;
+    bool wici_shadow_pooled;
+    bool wici_registered;
+    bool wici_rtas_recreatable;
+    bool wici_rtas_rebuild_pending;
+    bool wici_backing_pooled;
 };
 
 static inline void vkd3d_memory_allocation_slice(struct vkd3d_memory_allocation *dst,
@@ -1062,6 +1094,11 @@ enum vkd3d_resource_flag
     VKD3D_RESOURCE_ZERO_INITIALIZED       = (1u << 8),
     VKD3D_RESOURCE_RETAINED_GPU_REFERENCE = (1u << 9),
     VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE  = (1u << 10),
+    VKD3D_RESOURCE_WICI_SPARSE_BACKING    = (1u << 11),
+    /* Vulkan storage is sparse, but the D3D12 object remains a committed
+     * resource. Do not use VKD3D_RESOURCE_RESERVED for this: that flag is
+     * application-visible D3D12 semantics and changes copy/barrier behavior. */
+    VKD3D_RESOURCE_WICI_SPARSE_IMAGE      = (1u << 12),
 };
 
 #define VKD3D_INVALID_TILE_INDEX (~0u)
@@ -1181,6 +1218,24 @@ struct d3d12_resource
 
     VkImageView vrs_view;
 
+    uint64_t wici_resource_id;
+    bool wici_registered;
+    struct d3d12_resource *wici_next;
+    LONG wici_inflight_count;
+    unsigned int wici_paging_state;
+    VkDeviceSize wici_backing_size;
+    VkDeviceSize wici_backing_offset;
+    VkBuffer wici_shadow_buffer;
+    struct vkd3d_device_memory_allocation wici_shadow_memory;
+    VkDeviceSize wici_shadow_offset;
+    VkBufferImageCopy2 *wici_shadow_regions;
+    uint32_t wici_shadow_region_count;
+    VkDeviceSize wici_shadow_size;
+    bool wici_shadow_accounted;
+    bool wici_shadow_pooled;
+    bool wici_backing_pooled;
+    bool wici_backing_allocator_owned;
+
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
 };
@@ -1285,6 +1340,10 @@ HRESULT vkd3d_allocate_internal_buffer_memory(struct d3d12_device *device, VkBuf
 HRESULT vkd3d_create_buffer(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         const D3D12_RESOURCE_DESC1 *desc, const char *tag, VkBuffer *vk_buffer);
+HRESULT vkd3d_create_buffer_with_sparse_flags(struct d3d12_device *device,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        const D3D12_RESOURCE_DESC1 *desc, const char *tag,
+        VkBufferCreateFlags sparse_flags, VkBuffer *vk_buffer);
 HRESULT vkd3d_create_buffer_explicit_usage(struct d3d12_device *device,
         VkBufferUsageFlags2KHR vk_usage, VkDeviceSize vk_size, const char *tag, VkBuffer *vk_buffer);
 HRESULT vkd3d_get_image_allocation_info(struct d3d12_device *device,
@@ -1465,10 +1524,25 @@ STATIC_ASSERT(sizeof(struct vkd3d_descriptor_metadata_view) == 16);
 
 typedef uintptr_t vkd3d_cpu_descriptor_va_t;
 
+#define D3D12_DESC_COPY_BATCH_STACK_COUNT 64u
+struct d3d12_desc_copy_batch
+{
+    VkCopyDescriptorSet *vk_copies;
+    uint32_t vk_copy_count;
+    uint32_t vk_copy_capacity;
+    VkCopyDescriptorSet stack[D3D12_DESC_COPY_BATCH_STACK_COUNT];
+};
+
 void d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst, vkd3d_cpu_descriptor_va_t src,
         unsigned int count, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, struct d3d12_device *device);
+void d3d12_desc_copy_batched(vkd3d_cpu_descriptor_va_t dst, vkd3d_cpu_descriptor_va_t src,
+        unsigned int count, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, struct d3d12_device *device,
+        struct d3d12_desc_copy_batch *batch);
 void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst,
         vkd3d_cpu_descriptor_va_t src, struct d3d12_device *device);
+void d3d12_desc_copy_batch_init(struct d3d12_desc_copy_batch *batch);
+void d3d12_desc_copy_batch_flush(struct d3d12_desc_copy_batch *batch, struct d3d12_device *device);
+void d3d12_desc_copy_batch_cleanup(struct d3d12_desc_copy_batch *batch);
 
 void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t descriptor,
         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc);
@@ -1623,6 +1697,7 @@ struct d3d12_descriptor_heap
     LONG internal_refcount;
 
     uint64_t gpu_va;
+    uint64_t rvk_desc_ir_heap_id;
     D3D12_DESCRIPTOR_HEAP_DESC desc;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu_va;
 
@@ -1654,13 +1729,14 @@ struct d3d12_descriptor_heap
     struct d3d12_null_descriptor_template null_descriptor_template;
 
     struct d3d12_device *device;
+    uint64_t *wici_resource_ids;
 
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
 
     /* For descriptor heap, command allocator can borrow single descriptors from the heap
      * which is required in order to execute meta commands. */
-#define VKD3D_DESCRIPTOR_HEAP_META_DESCRIPTOR_COUNT 4096
+#define VKD3D_DESCRIPTOR_HEAP_META_DESCRIPTOR_COUNT 65536
     pthread_mutex_t meta_descriptor_lock;
     uint32_t *meta_descriptor_indices;
     size_t meta_descriptor_index_count;
@@ -3443,6 +3519,14 @@ struct d3d12_command_list
     size_t retained_resources_size;
     size_t retained_resources_count;
 
+    /* Synthetic residency IDs for pageable global-buffer allocations. Raw
+     * GPU VAs (root descriptors, vertex/index buffers, shader tables and RTAS
+     * inputs) do not necessarily retain an ID3D12Resource, so keep a separate
+     * command-list workset which is copied into the queue submission. */
+    uint64_t *wici_resource_ids;
+    size_t wici_resource_ids_size;
+    size_t wici_resource_ids_count;
+
     struct hash_map query_resolve_lut;
 
     struct d3d12_transfer_batch_state transfer_batch;
@@ -3671,6 +3755,8 @@ enum vkd3d_submission_type
     VKD3D_SUBMISSION_STOP,
     VKD3D_SUBMISSION_QUEUE_USING_CALLBACK,
     VKD3D_SUBMISSION_CPU_TIMELINE_CALLBACK,
+    VKD3D_SUBMISSION_RVK_EXECUTE_TIMELINE_WAIT,
+    VKD3D_SUBMISSION_RVK_NATIVE_COMMAND_BUFFER,
     VKD3D_SUBMISSION_DRAIN
 };
 
@@ -3724,6 +3810,9 @@ struct d3d12_command_queue_submission_execute
     struct d3d12_resource **retained_resources;
     UINT num_retained_resources;
 
+    uint64_t *wici_resource_ids;
+    UINT num_wici_resource_ids;
+
 #ifdef VKD3D_ENABLE_BREADCRUMBS
     /* Replays commands in submission order for heavy debug. */
     unsigned int *breadcrumb_indices;
@@ -3751,6 +3840,19 @@ struct d3d12_command_queue_submission_callback
     void *userdata;
 };
 
+struct d3d12_command_queue_submission_rvk_native_command_buffer
+{
+    VkCommandBuffer command_buffer;
+    vkd3d_rvk_native_submit_complete_fn complete;
+    void *userdata;
+};
+
+struct d3d12_command_queue_submission_rvk_execute_timeline_wait
+{
+    VkSemaphore timeline;
+    uint64_t value;
+};
+
 struct d3d12_command_queue_submission
 {
     enum vkd3d_submission_type type;
@@ -3761,6 +3863,8 @@ struct d3d12_command_queue_submission
         struct d3d12_command_queue_submission_execute execute;
         struct d3d12_command_queue_submission_bind_sparse bind_sparse;
         struct d3d12_command_queue_submission_callback callback;
+        struct d3d12_command_queue_submission_rvk_execute_timeline_wait rvk_execute_wait;
+        struct d3d12_command_queue_submission_rvk_native_command_buffer rvk_native;
     };
 };
 
@@ -3854,6 +3958,12 @@ struct d3d12_command_queue
     VkSemaphoreSubmitInfo *wait_semaphores;
     size_t wait_semaphores_size;
     size_t wait_semaphore_count;
+
+    /* RVK capture dependencies which must be consumed by an actual Execute,
+     * never by an intervening signal, drain, or native submission. */
+    VkSemaphoreSubmitInfo *rvk_execute_waits;
+    size_t rvk_execute_waits_size;
+    size_t rvk_execute_wait_count;
 
     VkSemaphore serializing_semaphore;
     bool serializing_semaphore_signaled;
@@ -5703,6 +5813,79 @@ struct vkd3d_nv_shader
     bool enabled;
 };
 
+struct vkd3d_wici_rtas_op;
+struct vkd3d_wici_paging_batch;
+
+struct vkd3d_wici_residency_dispatch
+{
+    bool enabled;
+    bool callbacks_registered;
+    bool queue_gate_initialized;
+    rwlock_t queue_gate;
+    struct d3d12_resource *resources;
+    struct vkd3d_memory_allocation *buffer_allocations;
+    struct vkd3d_wici_rtas_op *rtas_ops;
+    size_t rtas_op_count;
+    size_t rtas_op_capacity;
+    uint64_t rtas_op_serial;
+    struct hash_map rtas_index;
+    bool rtas_index_initialized;
+    bool paging_phase_active;
+    bool paging_batch_bind_active;
+    struct vkd3d_wici_paging_batch *paging_batch;
+    VkBuffer paging_shadow_buffer;
+    struct vkd3d_device_memory_allocation paging_shadow_memory;
+    VkDeviceSize paging_shadow_size;
+    struct vkd3d_device_memory_allocation paging_backing_memory;
+    VkDeviceSize paging_backing_size;
+    size_t paging_backing_resource_count;
+    PFN_vkWiciRegisterResourceWICI register_resource;
+    PFN_vkWiciUnregisterResourceWICI unregister_resource;
+    PFN_vkWiciRecordCommandResourceWICI record_command_resource;
+    PFN_vkWiciRecordPagingEventWICI record_paging_event;
+    PFN_vkWiciQueryResidencyStatsWICI query_stats;
+    PFN_vkWiciRegisterPagingCallbacksWICI register_paging_callbacks;
+    PFN_vkWiciUnregisterPagingCallbacksWICI unregister_paging_callbacks;
+    PFN_vkWiciPrepareResourcesWICI prepare_resources;
+};
+
+HRESULT vkd3d_wici_register_paging_backend(struct d3d12_device *device);
+void vkd3d_wici_residency_cleanup(struct d3d12_device *device);
+void vkd3d_wici_track_resource(struct d3d12_resource *resource);
+void vkd3d_wici_untrack_resource(struct d3d12_resource *resource);
+struct d3d12_resource *vkd3d_wici_acquire_resource_by_id(
+        struct d3d12_device *device, uint64_t resource_id);
+void vkd3d_wici_submission_begin(struct d3d12_resource *resource);
+void vkd3d_wici_submission_end(struct d3d12_resource *resource);
+HRESULT vkd3d_wici_prepare_resources(struct d3d12_device *device,
+        struct d3d12_resource **resources, size_t resource_count,
+        const uint64_t *extra_resource_ids, size_t extra_resource_count);
+void vkd3d_wici_resource_cleanup_backing(
+        struct d3d12_resource *resource);
+HRESULT vkd3d_wici_bind_sparse_buffer_memory(struct d3d12_device *device,
+        VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize size,
+        uint64_t *init_timeline_value);
+HRESULT vkd3d_wici_bind_sparse_resource(struct d3d12_resource *resource,
+        VkDeviceMemory memory);
+HRESULT vkd3d_wici_track_buffer_allocation(struct d3d12_device *device,
+        struct vkd3d_memory_allocation *allocation);
+void vkd3d_wici_untrack_buffer_allocation(struct d3d12_device *device,
+        struct vkd3d_memory_allocation *allocation);
+void vkd3d_wici_pin_buffer_allocation(struct d3d12_device *device,
+        struct vkd3d_memory_allocation *allocation);
+void vkd3d_wici_cleanup_buffer_allocation(struct d3d12_device *device,
+        struct vkd3d_memory_allocation *allocation);
+bool vkd3d_wici_capture_rtas_build(struct d3d12_device *device,
+        D3D12_GPU_VIRTUAL_ADDRESS dst_va,
+        const VkAccelerationStructureBuildGeometryInfoKHR *build_info,
+        const VkAccelerationStructureGeometryKHR *geometries,
+        const VkAccelerationStructureBuildRangeInfoKHR *ranges);
+bool vkd3d_wici_capture_rtas_copy(struct d3d12_device *device,
+        D3D12_GPU_VIRTUAL_ADDRESS dst_va,
+        const VkCopyAccelerationStructureInfoKHR *copy_info);
+void vkd3d_wici_forget_rtas(struct d3d12_device *device,
+        VkAccelerationStructureKHR acceleration_structure);
+
 uint32_t vkd3d_nv_shader_extn_entry_hash(const void *key);
 bool vkd3d_nv_shader_extn_entry_compare(const void *key, const struct hash_map_entry *entry);
 int vkd3d_nv_shader_init(struct d3d12_device *device);
@@ -5723,6 +5906,7 @@ struct d3d12_device
     uint32_t api_version;
     VkPhysicalDevice vk_physical_device;
     struct vkd3d_vk_device_procs vk_procs;
+    struct vkd3d_wici_residency_dispatch wici_residency;
 
     pthread_mutex_t mutex;
     pthread_mutex_t global_submission_mutex;
